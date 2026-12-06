@@ -15,3 +15,7 @@ native/pylon-vnc/target/
 
 # Rust 编译产物与缓存
 native/pylon-stream-sender/target/
+
+# 传输工具
+native/pylon-transfer/target/
+native/pylon-transfer/received/
