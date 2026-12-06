@@ -106,6 +106,10 @@ export default function StreamPane({ sessionId, host, onClose }: Props) {
       } else if (ev.type === 'stream:frame') {
         let dec = decoderRef.current
         if (!dec) {
+          // 必须等关键帧（带 SPS/PPS）才能正确配置解码器。
+          // 如果第一帧恰好是 P 帧，跳过它等下一个关键帧 —— 通常 2 秒内就到。
+          const probe = extractParams(ev.data)
+          if (!probe.sps || !probe.pps) return
           const canvas = canvasRef.current
           const w = canvas?.width || ev.data.length
           const h = canvas?.height || ev.data.length

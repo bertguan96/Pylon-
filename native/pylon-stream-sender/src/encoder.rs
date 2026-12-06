@@ -25,6 +25,8 @@ pub struct Encoder {
     stdin: ChildStdin,
     rx: Receiver<Vec<u8>>,
     read_buf: Vec<u8>,
+    /// 缓存的 SPS+PPS（ffmpeg 只在流开头发一次，控制台可能错过）
+    sps_pps: Vec<u8>,
     width: u32,
     height: u32,
     frames: u32,
@@ -117,6 +119,7 @@ impl Encoder {
             stdin,
             rx,
             read_buf: Vec::with_capacity(256 * 1024),
+            sps_pps: Vec::new(),
             width,
             height,
             frames: 0,
@@ -143,6 +146,19 @@ impl Encoder {
             self.read_buf.extend_from_slice(&chunk);
             if self.read_buf.len() >= 2 * 1024 * 1024 { break; }
         }
+        // 提取并缓存 SPS/PPS，每帧都带上（控制台随时能配置解码器）
+        if self.sps_pps.is_empty() {
+            self.sps_pps = extract_sps_pps(&self.read_buf);
+            if !self.sps_pps.is_empty() {
+                eprintln!("[encoder] 缓存 SPS/PPS {} bytes", self.sps_pps.len());
+            }
+        }
+        if !self.sps_pps.is_empty() && !self.read_buf.is_empty() {
+            let mut with_params = Vec::with_capacity(self.sps_pps.len() + self.read_buf.len());
+            with_params.extend_from_slice(&self.sps_pps);
+            with_params.extend_from_slice(&self.read_buf);
+            self.read_buf = with_params;
+        }
         Ok(&self.read_buf)
     }
 
@@ -153,6 +169,35 @@ impl Encoder {
     pub fn frames(&self) -> u32 {
         self.frames
     }
+}
+
+/// 从 Annex-B 流提取 SPS(type 7) + PPS(type 8)
+fn extract_sps_pps(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let (start, sclen) =
+            if data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1 { (i+4, 4) }
+            else if data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 { (i+3, 3) }
+            else { i += 1; continue };
+        let mut end = start;
+        while end + sclen <= data.len() {
+            let sc = if data[end]==0 && data[end+1]==0 && data[end+2]==0 && end+4<=data.len() && data[end+3]==1 { 4 }
+                     else if data[end]==0 && data[end+1]==0 && end+3<=data.len() && data[end+2]==1 { 3 }
+                     else { 0 };
+            if sc > 0 { break }
+            end += 1;
+        }
+        if end > start {
+            let t = data[start] & 0x1f;
+            if t == 7 || t == 8 {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&data[start..end]);
+            }
+        }
+        i = end.max(start + 1);
+    }
+    out
 }
 
 impl Drop for Encoder {
