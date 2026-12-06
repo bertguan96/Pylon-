@@ -10,6 +10,8 @@ mod capture;
 mod encoder;
 mod input;
 mod protocol;
+mod stats;
+mod ui;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -17,6 +19,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use capture::{Capture, CapturedFrame};
+use stats::new_shared;
 use encoder::{EncodeInput, Encoder};
 use protocol::*;
 
@@ -92,6 +95,25 @@ fn main() {
 
     // 预登记控制台 IP（如果是具体 IP）
     let mut clients: HashMap<SocketAddr, Instant> = HashMap::new();
+    // ---- 共享状态（推流线程写，GUI 线程读）
+    let stats = new_shared();
+    {
+        let mut st = stats.lock().unwrap();
+        st.width = width;
+        st.height = height;
+        st.fps_target = fps;
+        st.bitrate_target = bitrate;
+        st.running = true;
+    }
+
+    // ---- 启动状态面板（独立线程，窗口关闭时整个进程退出）
+    let panel_stats = stats.clone();
+    std::thread::spawn(move || {
+        ui::run_panel(panel_stats);
+        // 用户关掉面板窗口 = 退出被控端
+        std::process::exit(0);
+    });
+
     if console_ip != "any" && console_ip != "0.0.0.0" {
         if let Ok(ip) = console_ip.parse::<IpAddr>() {
             clients.insert(SocketAddr::new(ip, target_port), Instant::now());
@@ -161,6 +183,7 @@ fn main() {
     let mut stats_at = Instant::now();
     let mut frames = 0u64;
     let mut frames_skipped = 0u64;
+    let mut bytes_sent_this_sec = 0u64;
     let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
     let mut next_frame = Instant::now();
     let mut current: Option<CapturedFrame> = Some(first);
@@ -178,6 +201,11 @@ fn main() {
             let _ = sock.send_to(&pkt, from);
             seq = seq.wrapping_add(1);
             eprintln!("[sender] 客户端 {} 加入（共 {} 台）", from, clients.len());
+            {
+                let mut st = stats.lock().unwrap();
+                st.clients = clients.iter().map(|(a, t)| stats::ClientInfo { addr: *a, last_seen: *t }).collect();
+                st.error.clear();
+            }
         }
 
         // 剔除 6 秒无流量的客户端
@@ -189,6 +217,10 @@ fn main() {
             }
             alive
         });
+        {
+            let mut st = stats.lock().unwrap();
+            st.clients = clients.iter().map(|(a, t)| stats::ClientInfo { addr: *a, last_seen: *t }).collect();
+        }
 
         // 到点抓下一帧（控制帧率，避免采集线程空转）
         if Instant::now() < next_frame {
@@ -220,6 +252,7 @@ fn main() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("[sender] 编码失败: {e}");
+                stats.lock().unwrap().error = format!("编码失败: {}", e);
                 frames_skipped += 1;
                 continue;
             }
@@ -236,8 +269,10 @@ fn main() {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0);
-            send_frame(&sock, &clients, &mut seq, frame_id, ts_us, h264);
+            let (pkt_count, pkt_bytes) = send_frame(&sock, &clients, &mut seq, frame_id, ts_us, h264);
+            bytes_sent_this_sec += pkt_bytes as u64 * clients.len() as u64;
             frames += 1;
+            stats.lock().unwrap().frames_sent += pkt_count as u64;
         }
 
         // 编码器跑满 600 帧重建（避免临时文件无限增长）
@@ -255,14 +290,25 @@ fn main() {
         // 每秒统计
         if stats_at.elapsed() >= Duration::from_secs(1) {
             let secs = stats_at.elapsed().as_secs_f64();
+            let actual_fps = frames as f64 / secs;
+            // 估算上行带宽：每帧字节数 × 帧数 × 客户端数
+            let kbps = bytes_sent_this_sec as f64 * 8.0 / 1000.0 / secs;
             eprintln!(
-                "[sender] {} fps · {} 客户端 · 跳过 {} 帧",
-                (frames as f64 / secs).round() as u64,
+                "[sender] {:.0} fps · {:.1} Mbps · {} 客户端 · 跳过 {} 帧",
+                actual_fps,
+                kbps / 1000.0,
                 clients.len(),
                 frames_skipped
             );
+            {
+                let mut st = stats.lock().unwrap();
+                st.fps_actual = actual_fps;
+                st.kbps_actual = kbps;
+                st.dropped += frames_skipped;
+            }
             frames = 0;
             frames_skipped = 0;
+            bytes_sent_this_sec = 0;
             stats_at = Instant::now();
         }
     }
@@ -276,7 +322,8 @@ fn send_frame(
     frame_id: u32,
     ts_us: u64,
     h264: &[u8],
-) {
+) -> (usize, usize) {
+    let mut total_bytes = 0usize;
     let chunk = MAX_PAYLOAD - HEADER - FRAME_HEADER;
     let total = ((h264.len() + chunk - 1) / chunk).min(u16::MAX as usize) as u16;
     let mut off = 0usize;
@@ -292,10 +339,12 @@ fn send_frame(
         for addr in clients.keys() {
             let _ = sock.send_to(&pkt, addr);
         }
+        total_bytes += pkt.len();
         *seq = seq.wrapping_add(1);
         off += n;
         if off >= h264.len() {
             break;
         }
     }
+    (total as usize, total_bytes)
 }
